@@ -25,6 +25,13 @@ class Client(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
+    # Optional: lets the agent look up real records (orders, accounts, etc.) from
+    # the client app's own database instead of answering from general knowledge.
+    # Read-only, allowlisted lookups only — see app/services/db_lookup.py.
+    db_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    db_connection_url: Mapped[str] = mapped_column(Text, nullable=True)
+    db_lookup_config: Mapped[str] = mapped_column(Text, nullable=True)  # JSON: list of table configs
+
     conversations: Mapped[list["Conversation"]] = relationship(back_populates="client")
 
 

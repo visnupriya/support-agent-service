@@ -2,6 +2,8 @@ from anthropic import Anthropic
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.config import get_settings
+from app.models.db_models import Client
+from app.services import db_lookup
 
 settings = get_settings()
 _client = Anthropic(api_key=settings.anthropic_api_key)
@@ -14,6 +16,8 @@ say so plainly and let them know you're connecting them with a human.
 - Keep replies short and plain — this is a chat widget, not an essay.
 """
 
+MAX_TOOL_ROUNDS = 3  # guards against a runaway tool-call loop
+
 
 def _keywords() -> list[str]:
     return [k.strip().lower() for k in settings.escalation_keywords.split(",") if k.strip()]
@@ -25,19 +29,60 @@ def needs_escalation(user_message: str, assistant_reply: str) -> bool:
 
 
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=1, max=8))
-def get_reply(history: list[dict], user_message: str, system_prompt: str | None = None) -> str:
+def get_reply(
+    history: list[dict],
+    user_message: str,
+    system_prompt: str | None = None,
+    client: Client | None = None,
+) -> str:
     """
     history: list of {"role": "user"|"assistant", "content": str}, oldest first.
     Calls the Anthropic API and returns the assistant's plain-text reply.
+    If `client` has a database lookup configured, the model may call the
+    fetch_record tool one or more times before giving its final answer.
     """
     messages = history + [{"role": "user", "content": user_message}]
 
-    response = _client.messages.create(
+    tool_def = db_lookup.build_tool_definition(client) if client else None
+    tools = [tool_def] if tool_def else None
+
+    for _ in range(MAX_TOOL_ROUNDS):
+        create_kwargs = dict(
+            model=settings.anthropic_model,
+            max_tokens=1024,
+            system=system_prompt or DEFAULT_SYSTEM_PROMPT,
+            messages=messages,
+        )
+        if tools:
+            create_kwargs["tools"] = tools
+        response = _client.messages.create(**create_kwargs)
+
+        if response.stop_reason != "tool_use":
+            parts = [block.text for block in response.content if block.type == "text"]
+            return "\n".join(parts).strip() or "Sorry, I wasn't able to generate a response — please try again."
+
+        # Model wants to call fetch_record — run it and feed the result back.
+        messages.append({"role": "assistant", "content": response.content})
+        tool_results = []
+        for block in response.content:
+            if block.type != "tool_use":
+                continue
+            result = db_lookup.fetch_record(client, block.input.get("lookup", ""), block.input.get("id", ""))
+            tool_results.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": str(result),
+                }
+            )
+        messages.append({"role": "user", "content": tool_results})
+
+    # Ran out of tool-call rounds — ask once more for a plain answer without further tool use.
+    final = _client.messages.create(
         model=settings.anthropic_model,
         max_tokens=1024,
         system=system_prompt or DEFAULT_SYSTEM_PROMPT,
         messages=messages,
     )
-
-    parts = [block.text for block in response.content if block.type == "text"]
+    parts = [block.text for block in final.content if block.type == "text"]
     return "\n".join(parts).strip() or "Sorry, I wasn't able to generate a response — please try again."

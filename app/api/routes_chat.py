@@ -32,7 +32,9 @@ def _get_or_create_conversation(db: Session, client: Client, req: ChatRequest) -
 def _handle_turn(db: Session, client: Client, conv: Conversation, user_message: str) -> ChatResponse:
     history = session_store.get_history(conv.id)
 
-    reply = claude_client.get_reply(history, user_message, system_prompt=client.system_prompt or None)
+    reply = claude_client.get_reply(
+        history, user_message, system_prompt=client.system_prompt or None, client=client
+    )
     escalate = claude_client.needs_escalation(user_message, reply)
 
     # persist to durable storage

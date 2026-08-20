@@ -13,6 +13,8 @@ services:
       - db
       - redis
     restart: unless-stopped
+    networks:
+      - vtoxapi_default
 
   worker:
     build: .
@@ -24,6 +26,8 @@ services:
       - db
       - redis
     restart: unless-stopped
+    networks:
+      - vtoxapi_default
 
   db:
     image: mysql:8.0
@@ -46,3 +50,7 @@ services:
 
 volumes:
   mysql_data:
+
+networks:
+  vtoxapi_default:
+    external: true

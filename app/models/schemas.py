@@ -38,3 +38,29 @@ class ClientCreate(BaseModel):
 class ClientCreated(BaseModel):
     client_id: str
     api_key: str  # returned once, plaintext, never stored
+
+
+class TableLookupConfig(BaseModel):
+    """
+    One allowlisted table the agent may read from. `name` is what the agent
+    refers to it as; `table`/`key_column`/`columns` are the actual identifiers
+    used to build the query — never taken from user or model input directly.
+    """
+
+    name: str = Field(..., description="Short label the agent uses to refer to this lookup, e.g. 'order'")
+    table: str = Field(..., description="Actual table name in the client's database")
+    key_column: str = Field(..., description="Column used to look up a single record, e.g. 'order_id'")
+    columns: list[str] = Field(..., min_length=1, description="Columns the agent is allowed to see")
+    description: str = Field("", description="Shown to the model so it knows when to use this lookup")
+
+
+class DatabaseConfigIn(BaseModel):
+    enabled: bool = True
+    connection_url: str = Field(..., description="Read-only DB user's connection string, e.g. mysql+pymysql://ro_user:pw@host:3306/appdb")
+    tables: list[TableLookupConfig] = Field(..., min_length=1)
+
+
+class DatabaseConfigOut(BaseModel):
+    enabled: bool
+    tables: list[TableLookupConfig]
+    # connection_url intentionally omitted from responses

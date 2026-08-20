@@ -42,9 +42,9 @@ cp .env.example .env
 docker compose up --build
 ```
 
-This starts: `api` (port 8001), `worker` (Celery), `db` (MySQL), `redis`.
+This starts: `api` (port 8000), `worker` (Celery), `db` (MySQL), `redis`.
 
-Check it's alive: `curl http://localhost:8001/health`
+Check it's alive: `curl http://localhost:8000/health`
 
 ## Registering a client app
 
@@ -52,7 +52,7 @@ Every web or mobile app that wants to use the agent needs credentials.
 Create one via the admin endpoint (protected by `JWT_SECRET` as `X-Admin-Key`):
 
 ```bash
-curl -X POST http://localhost:8001/v1/admin/clients \
+curl -X POST http://localhost:8000/v1/admin/clients \
   -H "X-Admin-Key: $JWT_SECRET" \
   -H "Content-Type: application/json" \
   -d '{
@@ -66,6 +66,8 @@ curl -X POST http://localhost:8001/v1/admin/clients \
 Response (shown once — store it):
 ```json
 { "client_id": "acme-web", "api_key": "AbC123..." }
+{"client_id":"acme-web","api_key":"BnQoRuhAklJncxaO5w7529kVVnfsOeP0hbv2omZrwx8"}
+{"client_id":"Valleymedical","api_key":"054IMYq2IPeVwwT7MbOxAZiLOldoGkkrJXWbVaEu4lE"}
 ```
 
 Alternatively, set `SEED_CLIENTS` in `.env` to auto-create clients on boot
@@ -149,6 +151,59 @@ When it fires:
 3. The API response includes `"escalated": true` and a `ticket_id` so the
    frontend can show a "we've looped in a human" message.
 
+## Connecting a client's own database (record lookups)
+
+By default the agent only knows what's in the conversation. If you want it
+to answer "where's my order #4471" with a real answer, point it at a
+**read-only** slice of your app's database:
+
+```bash
+curl -X PUT http://localhost:8000/v1/admin/clients/acme-web/database \
+  -H "X-Admin-Key: $JWT_SECRET" \
+  -H "Content-Type: application/json" \
+  -d '{
+        "enabled": true,
+        "connection_url": "mysql+pymysql://readonly_user:pw@acme-db-host:3306/acme_app",
+        "tables": [
+          {
+            "name": "order",
+            "table": "orders",
+            "key_column": "order_id",
+            "columns": ["order_id", "status", "eta", "total"],
+            "description": "Look up an order by its order ID"
+          }
+        ]
+      }'
+```
+
+What this gets you:
+- The model is given a `fetch_record` tool scoped only to the `name`s you
+  listed (here, just `order`). It decides on its own when a user's question
+  warrants a lookup.
+- Table/column/key names come **only** from this config — never from the
+  user's message or the model's output — so there's no SQL injection surface
+  from either side. The user-supplied value (e.g. the order ID) is only ever
+  bound as a query parameter.
+- Only `SELECT <allowed columns> FROM <table> WHERE <key_column> = :id LIMIT 1`
+  is possible. No joins, no arbitrary SQL, no writes.
+
+**Security notes — please actually do these:**
+- `connection_url` should be a **read-only** database user with `SELECT`
+  grants on only the tables you're listing here — not your app's main
+  credentials. If that user is compromised via this service, it should be
+  able to read a handful of columns and nothing else.
+- Use `mysql+pymysql://...?ssl=true` (or your driver's TLS option) if the
+  database isn't on a private network the API container already trusts.
+- The connection string is stored in this service's own MySQL database as
+  plaintext right now — fine for a private VPC, not fine for a public
+  deployment. Swap `Client.db_connection_url` for a secrets-manager
+  reference (AWS Secrets Manager, etc.) before going to production with
+  untrusted operators.
+- `GET /v1/admin/clients/{id}/database` never returns the connection string,
+  only the table config, so it's safe to call from tooling/dashboards.
+
+To turn it off: `DELETE /v1/admin/clients/{client_id}/database`.
+
 ## What's stubbed vs. production-ready
 
 - **Ready**: auth per client, conversation persistence, Redis context window,
@@ -162,5 +217,36 @@ When it fires:
     dir ready for `alembic init`).
   - A real knowledge-base/RAG lookup if you want the agent grounded in your
     docs rather than just system-prompt instructions.
+  - Store `db_connection_url` in a secrets manager rather than in this
+    service's own database (see the database-lookup section above).
   - TLS termination (put this behind nginx/ALB — the containers here speak
     plain HTTP).
+
+
+
+docker exec -it a5d82f7d0667 mysql -u root -p
+
+CREATE USER 'support_agent'@'%' IDENTIFIED BY 'vtoxapi'; GRANT SELECT ON valleytoxicologyapi.orders_order TO 'support_agent'@'%'; FLUSH PRIVILEGES;
+
+
+docker exec -it support-agent-service-api-1 python3 -c "import pymysql; pymysql.connect(host='vtoxapi_db_1', port=3306, user='support_agent', password='vtoxapi', database='valleytoxicologyapi')"
+
+docker exec -it support-agent-service-api-1 python3 -c "import pymysql; pymysql.connect(host='vtoxapi_db_1', port=3306, user='support_agent', password='vtoxapi', database='valleytoxicologyapi')"
+
+docker exec -it a5d82f7d0667 mysql -u root -p -e "SELECT user, host FROM mysql.user WHERE user IN ('support_agent','support_agent_ro');"
+Enter password:
++------------------+------+
+| user             | host |
++------------------+------+
+| support_agent    | %    |
+| support_agent_ro | %    |
++------------------+------+
+
+
+docker exec -it a5d82f7d0667 mysql -u root -p -e "ALTER USER 'support_agent'@'%' IDENTIFIED BY 'vtoxapi'; FLUSH PRIVILEGES;"
+
+docker exec -it a5d82f7d0667 mysql -u root -p -e "SHOW GRANTS FOR 'support_agent'@'%';"
+
+docker exec -it support-agent-service-api-1 python3 -c "import pymysql; pymysql.connect(host='vtoxapi_db_1', port=3306, user='support_agent', password='vtoxapi', database='valleytoxicologyapi')"
+
+docker exec -it a5d82f7d0667 mysql -u root -p -e "GRANT SELECT ON valleytoxicologyapi.orders_order TO 'support_agent'@'%'; FLUSH PRIVILEGES;"
