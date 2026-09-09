@@ -32,7 +32,9 @@ def _get_or_create_conversation(db: Session, client: Client, req: ChatRequest) -
 def _handle_turn(db: Session, client: Client, conv: Conversation, user_message: str) -> ChatResponse:
     history = session_store.get_history(conv.id)
 
-    reply = claude_client.get_reply(history, user_message, system_prompt=client.system_prompt or None)
+    reply = claude_client.get_reply(
+        history, user_message, system_prompt=client.system_prompt or None, client=client, db=db
+    )
     escalate = claude_client.needs_escalation(user_message, reply)
 
     # persist to durable storage
@@ -67,6 +69,7 @@ def send_message(
     client: Client = Depends(get_current_client),
 ):
     """Single request/response turn — what a mobile app or a simple web form would call."""
+    print("*********************chat")
     conv = _get_or_create_conversation(db, client, req)
     return _handle_turn(db, client, conv, req.message)
 

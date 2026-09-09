@@ -9,10 +9,15 @@ services:
     ports:
       - "8001:8001"
     env_file: .env
+    environment:
+      PYTHONUNBUFFERED: "1"
     depends_on:
       - db
       - redis
     restart: unless-stopped
+    networks:
+      - vtoxapi_default
+      - support-agent-service_default
 
   worker:
     build: .
@@ -24,6 +29,9 @@ services:
       - db
       - redis
     restart: unless-stopped
+    networks:
+      - vtoxapi_default
+      - support-agent-service_default
 
   db:
     image: mysql:8.0
@@ -37,12 +45,22 @@ services:
     ports:
       - "3306:3306"
     restart: unless-stopped
+    networks:
+      - support-agent-service_default
 
   redis:
     image: redis:7-alpine
     ports:
       - "6379:6379"
     restart: unless-stopped
+    networks:
+      - support-agent-service_default
 
 volumes:
   mysql_data:
+
+networks:
+  vtoxapi_default:
+    external: true
+  support-agent-service_default:
+    driver: bridge

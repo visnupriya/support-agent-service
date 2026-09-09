@@ -25,7 +25,15 @@ class Client(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
+    # Optional: lets the agent look up real records (orders, accounts, etc.) from
+    # the client app's own database instead of answering from general knowledge.
+    # Read-only, allowlisted lookups only — see app/services/db_lookup.py.
+    db_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    db_connection_url: Mapped[str] = mapped_column(Text, nullable=True)
+    db_lookup_config: Mapped[str] = mapped_column(Text, nullable=True)  # JSON: list of table configs
+
     conversations: Mapped[list["Conversation"]] = relationship(back_populates="client")
+    knowledge_chunks: Mapped[list["KnowledgeChunk"]] = relationship(back_populates="client")
 
 
 class Conversation(Base):
@@ -69,3 +77,23 @@ class SupportTicket(Base):
         Enum("pending", "acknowledged", "resolved", name="ticket_status"), default="pending"
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class KnowledgeChunk(Base):
+    """
+    One embedded chunk of ingested knowledge-base content (FAQ, docs, policies)
+    for a given client. Retrieved by cosine similarity at query time — see
+    app/services/rag.py. Replaces/complements live DB lookups for content that
+    doesn't change per-request (policies, how-tos, product info).
+    """
+
+    __tablename__ = "knowledge_chunks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    client_fk: Mapped[str] = mapped_column(ForeignKey("clients.id"), index=True)
+    source: Mapped[str] = mapped_column(String(256), default="")  # e.g. filename or doc title, for citing back
+    content: Mapped[str] = mapped_column(Text)
+    embedding: Mapped[str] = mapped_column(Text)  # JSON-encoded list[float]
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    client: Mapped["Client"] = relationship(back_populates="knowledge_chunks")
