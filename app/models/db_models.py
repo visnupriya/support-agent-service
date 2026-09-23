@@ -1,7 +1,8 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import String, Text, DateTime, ForeignKey, Boolean, Enum
+from sqlalchemy import String, Text, DateTime, ForeignKey, Boolean, Enum, Integer, case
+from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -9,6 +10,12 @@ from app.db import Base
 
 def gen_uuid() -> str:
     return str(uuid.uuid4())
+
+
+# MySQL DATETIME truncates to whole seconds, so the two messages of a single turn
+# tie and come back in arbitrary order. Messages are the one table ordered by this
+# column, so it needs sub-second precision; .with_variant keeps SQLite etc. working.
+PreciseDateTime = DateTime().with_variant(MySQLDateTime(fsp=6), "mysql")
 
 
 class Client(Base):
@@ -50,7 +57,15 @@ class Conversation(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     client: Mapped["Client"] = relationship(back_populates="conversations")
-    messages: Mapped[list["Message"]] = relationship(back_populates="conversation", order_by="Message.created_at")
+    # The CASE breaks ties by putting the user's message before the reply it produced.
+    # Only rows written before created_at gained sub-second precision can tie at all,
+    # so this is a no-op for everything written since. Ordering on `role` directly
+    # would not work: it is a MySQL ENUM, which sorts by declaration index rather
+    # than alphabetically, so the direction would differ per backend.
+    messages: Mapped[list["Message"]] = relationship(
+        back_populates="conversation",
+        order_by=lambda: (Message.created_at, case((Message.role == "user", 0), else_=1)),
+    )
 
 
 class Message(Base):
@@ -60,7 +75,7 @@ class Message(Base):
     conversation_fk: Mapped[str] = mapped_column(ForeignKey("conversations.id"))
     role: Mapped[str] = mapped_column(Enum("user", "assistant", "system", name="message_role"))
     content: Mapped[str] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(PreciseDateTime, default=datetime.utcnow)
 
     conversation: Mapped["Conversation"] = relationship(back_populates="messages")
 
@@ -76,6 +91,19 @@ class SupportTicket(Base):
     status: Mapped[str] = mapped_column(
         Enum("pending", "acknowledged", "resolved", name="ticket_status"), default="pending"
     )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class UsageRecord(Base):
+    """Per-turn Anthropic token usage, so a client's spend can be attributed and billed back."""
+
+    __tablename__ = "usage_records"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    client_fk: Mapped[str] = mapped_column(ForeignKey("clients.id"), index=True)
+    conversation_fk: Mapped[str] = mapped_column(ForeignKey("conversations.id"), index=True)
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 

@@ -44,10 +44,14 @@
     #sw-bubble { position: fixed; bottom: 20px; right: 20px; width: 56px; height: 56px;
       border-radius: 50%; background: #5B4FE9; color: #fff; display: flex; align-items: center;
       justify-content: center; cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,.2); z-index: 999999; font-size: 24px; }
-    #sw-panel { position: fixed; bottom: 88px; right: 20px; width: 340px; max-height: 580px;
+    #sw-panel { position: fixed; bottom: 88px; right: 20px; width: 440px; max-height: 580px;
       background: #fff; border-radius: 12px; box-shadow: 0 8px 30px rgba(0,0,0,.2); display: none;
       flex-direction: column; overflow: hidden; z-index: 999999; font-family: -apple-system, sans-serif; }
-    #sw-header { background: #5B4FE9; color: #fff; padding: 12px 16px; font-weight: 600; }
+    #sw-header { background: #5B4FE9; color: #fff; padding: 12px 16px; font-weight: 600;
+      display: flex; align-items: center; justify-content: space-between; }
+    #sw-close { border: none; background: transparent; color: #fff; font-size: 22px; line-height: 1;
+      padding: 0 2px; cursor: pointer; opacity: .85; }
+    #sw-close:hover { opacity: 1; }
     #sw-messages { flex: 1; overflow-y: auto; padding: 12px; font-size: 14px; padding-top: 35px; padding-bottom: 35px; }
     #sw-messages .msg { margin-bottom: 10px; line-height: 1.4; }
     #sw-messages .user { text-align: right; color: #222; }
@@ -68,7 +72,7 @@
   const panel = document.createElement("div");
   panel.id = "sw-panel";
   panel.innerHTML = `
-    <div id="sw-header">Support</div>
+    <div id="sw-header"><span>Support</span><button id="sw-close" type="button" aria-label="Close support chat">×</button></div>
     <div id="sw-messages"></div>
     <div id="sw-input-row">
       <input id="sw-input" type="text" placeholder="Type a message..." />
@@ -82,9 +86,14 @@
   const messagesEl = panel.querySelector("#sw-messages");
   const inputEl = panel.querySelector("#sw-input");
   const sendBtn = panel.querySelector("#sw-send");
+  const closeBtn = panel.querySelector("#sw-close");
 
   bubble.addEventListener("click", () => {
     panel.style.display = panel.style.display === "flex" ? "none" : "flex";
+  });
+
+  closeBtn.addEventListener("click", () => {
+    panel.style.display = "none";
   });
 
   function addMessage(role, text) {

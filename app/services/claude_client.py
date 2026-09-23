@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+
 from anthropic import Anthropic
 from sqlalchemy.orm import Session
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -20,6 +22,22 @@ say so plainly and let them know you're connecting them with a human.
 """
 
 MAX_TOOL_ROUNDS = 3  # guards against a runaway tool-call loop
+
+FALLBACK_REPLY = "Sorry, I wasn't able to generate a response — please try again."
+
+
+@dataclass
+class ReplyResult:
+    """The assistant's answer plus what the turn cost, summed over every tool round."""
+
+    reply: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+def _text_of(response) -> str:
+    parts = [block.text for block in response.content if block.type == "text"]
+    return "\n".join(parts).strip()
 
 SEARCH_KB_TOOL = {
     "name": "search_knowledge_base",
@@ -79,16 +97,17 @@ def get_reply(
     system_prompt: str | None = None,
     client: Client | None = None,
     db: Session | None = None,
-) -> str:
+) -> ReplyResult:
     """
     history: list of {"role": "user"|"assistant", "content": str}, oldest first.
-    Calls the Anthropic API and returns the assistant's plain-text reply.
-    The model may call search_knowledge_base (if this client has ingested
-    content) and/or fetch_record (if this client has a DB lookup configured)
-    one or more times before giving its final answer.
+    Calls the Anthropic API and returns the assistant's plain-text reply along
+    with the turn's token usage. The model may call search_knowledge_base (if
+    this client has ingested content) and/or fetch_record (if this client has a
+    DB lookup configured) one or more times before giving its final answer.
     """
     messages = history + [{"role": "user", "content": user_message}]
     tools = _build_tools(db, client)
+    input_tokens = output_tokens = 0
 
     for _ in range(MAX_TOOL_ROUNDS):
         create_kwargs = dict(
@@ -100,10 +119,11 @@ def get_reply(
         if tools:
             create_kwargs["tools"] = tools
         response = _client.messages.create(**create_kwargs)
+        input_tokens += response.usage.input_tokens
+        output_tokens += response.usage.output_tokens
 
         if response.stop_reason != "tool_use":
-            parts = [block.text for block in response.content if block.type == "text"]
-            return "\n".join(parts).strip() or "Sorry, I wasn't able to generate a response — please try again."
+            return ReplyResult(_text_of(response) or FALLBACK_REPLY, input_tokens, output_tokens)
 
         messages.append({"role": "assistant", "content": response.content})
         tool_results = []
@@ -121,5 +141,6 @@ def get_reply(
         system=system_prompt or DEFAULT_SYSTEM_PROMPT,
         messages=messages,
     )
-    parts = [block.text for block in final.content if block.type == "text"]
-    return "\n".join(parts).strip() or "Sorry, I wasn't able to generate a response — please try again."
+    input_tokens += final.usage.input_tokens
+    output_tokens += final.usage.output_tokens
+    return ReplyResult(_text_of(final) or FALLBACK_REPLY, input_tokens, output_tokens)

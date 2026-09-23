@@ -8,6 +8,13 @@ class Settings(BaseSettings):
     anthropic_api_key: str
     anthropic_model: str = "claude-sonnet-5"
 
+    # Jev (typesafe.ai) pre-classifies each inbound message — see app/services/jev_triage.py.
+    # Leave empty to skip triage entirely and fall back to keyword escalation.
+    jev_api_key: str = ""
+    jev_api_url: str = "https://api.typesafe.ai/v1/systemone"
+    jev_model: str = "jev-latest"
+    jev_timeout_seconds: float = 5.0
+
     database_url: str
     redis_url: str = "redis://redis:6379/0"
 

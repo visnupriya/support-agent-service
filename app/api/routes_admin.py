@@ -1,13 +1,17 @@
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 import json
 
 from app.db import get_db
 from app.core.security import require_admin, generate_api_key, hash_api_key
-from app.models.db_models import Client
+from app.models.db_models import Client, Conversation
 from app.models.schemas import (
     ClientCreate,
     ClientCreated,
+    ClientUpdate,
+    AdminClientOut,
+    AdminOverview,
     DatabaseConfigIn,
     DatabaseConfigOut,
     TableLookupConfig,
@@ -44,6 +48,39 @@ def create_client(payload: ClientCreate, db: Session = Depends(get_db)):
     db.commit()
 
     return ClientCreated(client_id=payload.client_id, api_key=raw_key)
+
+
+@router.get("/overview", response_model=AdminOverview)
+def admin_overview(db: Session = Depends(get_db)):
+    clients = db.query(Client).order_by(Client.created_at.desc()).all()
+    conversation_counts = dict(
+        db.query(Conversation.channel, func.count(Conversation.id)).group_by(Conversation.channel).all()
+    )
+    rows = []
+    for client in clients:
+        types = sorted({conversation.channel for conversation in client.conversations})
+        files = sorted({chunk.source for chunk in client.knowledge_chunks if chunk.source})
+        rows.append(AdminClientOut(client_id=client.client_id, name=client.name, allowed_origin=client.allowed_origin,
+            system_prompt=client.system_prompt, is_active=client.is_active, conversation_count=len(client.conversations),
+            conversation_types=types, uploaded_files=files))
+    return AdminOverview(total_clients=len(clients), active_clients=sum(client.is_active for client in clients),
+        total_conversations=sum(conversation_counts.values()), conversation_types=conversation_counts,
+        total_files=sum(len(row.uploaded_files) for row in rows), clients=rows)
+
+
+@router.put("/clients/{client_id}", response_model=AdminClientOut)
+def update_client(client_id: str, payload: ClientUpdate, db: Session = Depends(get_db)):
+    client = db.query(Client).filter(Client.client_id == client_id).first()
+    if not client:
+        raise HTTPException(status_code=404, detail="not found")
+    client.name, client.allowed_origin, client.system_prompt = payload.name, payload.allowed_origin, payload.system_prompt
+    db.commit()
+    db.refresh(client)
+    types = sorted({conversation.channel for conversation in client.conversations})
+    files = sorted({chunk.source for chunk in client.knowledge_chunks if chunk.source})
+    return AdminClientOut(client_id=client.client_id, name=client.name, allowed_origin=client.allowed_origin,
+        system_prompt=client.system_prompt, is_active=client.is_active, conversation_count=len(client.conversations),
+        conversation_types=types, uploaded_files=files)
 
 
 @router.delete("/clients/{client_id}")

@@ -1,11 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.db import get_db
 from app.core.security import get_current_client
-from app.models.db_models import Client, Conversation, Message, SupportTicket
+from app.models.db_models import Client, Conversation, Message, SupportTicket, UsageRecord
 from app.models.schemas import ChatRequest, ChatResponse, ConversationHistory, MessageOut
-from app.services import session_store, claude_client
+from app.services import session_store, claude_client, db_lookup, jev_triage
 from app.services.tasks import notify_ticket_created
 
 router = APIRouter(prefix="/v1/chat", tags=["chat"])
@@ -29,49 +30,98 @@ def _get_or_create_conversation(db: Session, client: Client, req: ChatRequest) -
     return conv
 
 
-def _handle_turn(db: Session, client: Client, conv: Conversation, user_message: str) -> ChatResponse:
-    history = session_store.get_history(conv.id)
-
-    reply = claude_client.get_reply(
-        history, user_message, system_prompt=client.system_prompt or None, client=client, db=db
-    )
-    escalate = claude_client.needs_escalation(user_message, reply)
-
-    # persist to durable storage
+def _record_turn(db, conv, user_message, reply, client, result=None):
+    """Persists one turn to MySQL (durable) and Redis (the context window Claude sees next)."""
     db.add(Message(conversation_fk=conv.id, role="user", content=user_message))
     db.add(Message(conversation_fk=conv.id, role="assistant", content=reply))
-
-    # persist to fast session cache for context on the next turn
+    if result is not None:
+        db.add(
+            UsageRecord(
+                client_fk=client.id,
+                conversation_fk=conv.id,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+            )
+        )
     session_store.append_message(conv.id, "user", user_message)
     session_store.append_message(conv.id, "assistant", reply)
 
-    ticket_id = None
-    if escalate:
-        conv.status = "escalated"
-        ticket = SupportTicket(conversation_fk=conv.id, reason="Auto-detected escalation trigger")
-        db.add(ticket)
-        db.commit()
-        db.refresh(ticket)
-        ticket_id = ticket.id
 
-        transcript = "\n".join(f"{m['role']}: {m['content']}" for m in session_store.get_history(conv.id))
-        notify_ticket_created.delay(ticket.id, conv.id, client.name, ticket.reason, transcript)
-    else:
-        db.commit()
+def _escalate(db: Session, client: Client, conv: Conversation, reason: str) -> str:
+    """Marks the conversation escalated, opens a ticket, and queues the human handoff."""
+    conv.status = "escalated"
+    ticket = SupportTicket(conversation_fk=conv.id, reason=reason)
+    db.add(ticket)
+    db.commit()
+    db.refresh(ticket)
 
-    return ChatResponse(conversation_id=conv.id, reply=reply, escalated=escalate, ticket_id=ticket_id)
+    transcript = "\n".join(f"{m['role']}: {m['content']}" for m in session_store.get_history(conv.id))
+    notify_ticket_created.delay(ticket.id, conv.id, client.name, reason, transcript)
+    return ticket.id
+
+
+def _lookup_record(client: Client, decision: jev_triage.TriageDecision) -> str:
+    """
+    Pre-fetches the record the user referenced so Claude answers from it directly
+    instead of spending a tool round asking for it. Best-effort: any problem here
+    just means the model falls back to its own fetch_record tool.
+    """
+    tables = db_lookup.get_table_configs(client)
+    if not client.db_enabled or not tables:
+        return ""
+    record = db_lookup.fetch_record(client, tables[0]["name"], decision.account_id)
+    return f"\n\n[Customer record]: {record}" if isinstance(record, dict) else ""
+
+
+async def _handle_turn(db: Session, client: Client, conv: Conversation, user_message: str) -> ChatResponse:
+    decision = await jev_triage.triage_message(user_message, client.client_id)
+    print(f"Triage decision: urgent={decision.is_urgent}, sentiment={decision.sentiment}, escalate={decision.should_escalate}, fetch_db={decision.should_fetch_db}")
+    print("***********_handle_turn**********")
+    # An urgent or angry user goes straight to a human — no point making them
+    # talk to the agent first.
+    if decision.should_escalate:
+        reply = "I see this is urgent. Let me connect you with a team member who can help right away."
+        _record_turn(db, conv, user_message, reply, client)
+        ticket_id = _escalate(db, client, conv, f"Triage: urgent={decision.is_urgent}, sentiment={decision.sentiment}")
+        return ChatResponse(conversation_id=conv.id, reply=reply, escalated=True, ticket_id=ticket_id)
+
+    record_context = ""
+    if decision.should_fetch_db:
+        record_context = await run_in_threadpool(_lookup_record, client, decision)
+
+    # get_reply blocks (Anthropic SDK + embedding search are sync), and this
+    # handler is async for the triage call — keep it off the event loop.
+    history = session_store.get_history(conv.id)
+    result = await run_in_threadpool(
+        claude_client.get_reply,
+        history,
+        user_message + record_context,
+        system_prompt=client.system_prompt or None,
+        client=client,
+        db=db,
+    )
+
+    _record_turn(db, conv, user_message, result.reply, client, result)
+
+    # Triage only sees the user's message; the reply can still reveal that this
+    # needs a human (a refund, an account change), so keep the keyword check too.
+    if claude_client.needs_escalation(user_message, result.reply):
+        ticket_id = _escalate(db, client, conv, "Auto-detected escalation trigger")
+        return ChatResponse(conversation_id=conv.id, reply=result.reply, escalated=True, ticket_id=ticket_id)
+
+    db.commit()
+    return ChatResponse(conversation_id=conv.id, reply=result.reply)
 
 
 @router.post("/message", response_model=ChatResponse)
-def send_message(
+async def send_message(
     req: ChatRequest,
     db: Session = Depends(get_db),
     client: Client = Depends(get_current_client),
 ):
     """Single request/response turn — what a mobile app or a simple web form would call."""
-    print("*********************chat")
     conv = _get_or_create_conversation(db, client, req)
-    return _handle_turn(db, client, conv, req.message)
+    return await _handle_turn(db, client, conv, req.message)
 
 
 @router.get("/conversations/{conversation_id}", response_model=ConversationHistory)
@@ -136,7 +186,7 @@ async def chat_websocket(websocket: WebSocket):
             user_message = data.get("message", "").strip()
             if not user_message:
                 continue
-            result = _handle_turn(db, client, conv, user_message)
+            result = await _handle_turn(db, client, conv, user_message)
             await websocket.send_json(result.model_dump())
 
     except WebSocketDisconnect:

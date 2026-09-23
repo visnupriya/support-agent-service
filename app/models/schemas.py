@@ -40,6 +40,32 @@ class ClientCreated(BaseModel):
     api_key: str  # returned once, plaintext, never stored
 
 
+class ClientUpdate(BaseModel):
+    name: str
+    allowed_origin: str = "*"
+    system_prompt: str = ""
+
+
+class AdminClientOut(BaseModel):
+    client_id: str
+    name: str
+    allowed_origin: str
+    system_prompt: str
+    is_active: bool
+    conversation_count: int
+    conversation_types: list[str]
+    uploaded_files: list[str]
+
+
+class AdminOverview(BaseModel):
+    total_clients: int
+    active_clients: int
+    total_conversations: int
+    conversation_types: dict[str, int]
+    total_files: int
+    clients: list[AdminClientOut]
+
+
 class TableLookupConfig(BaseModel):
     """
     One allowlisted table the agent may read from. `name` is what the agent
